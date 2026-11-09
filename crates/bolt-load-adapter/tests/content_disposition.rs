@@ -167,12 +167,12 @@ async fn custom_decoders_and_cached_metadata() {
             check(adapter, Some("a"), lines).await;
         }
         #[cfg(feature = "ureq2")]
-        check(
-            blocking(&url).with_filename_decoder(extra),
-            Some(name),
-            lines,
-        )
-        .await;
+        {
+            let adapter = blocking(&url);
+            let meta = adapter.retrieve_meta().await.unwrap();
+            assert_eq!(meta.filename.as_deref(), Some("a"));
+            check(adapter.with_filename_decoder(extra), Some(name), lines).await;
+        }
         server.abort();
     }
 }
