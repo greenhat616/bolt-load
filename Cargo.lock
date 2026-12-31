@@ -637,15 +637,16 @@ name = "bolt-load-http"
 version = "0.2.0"
 dependencies = [
  "bolt-load-core",
+ "bolt-load-tests",
  "bytes",
  "futures",
  "headers",
  "http",
  "httpdate",
  "language-tags",
- "percent-encoding",
  "pretty_assertions",
- "regex",
+ "proptest",
+ "snafu",
 ]
 
 [[package]]

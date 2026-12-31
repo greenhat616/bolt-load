@@ -46,6 +46,41 @@ let adapter = agent.into_ureq_adapter(("GET", url));
 - One cached HEAD response for the meta, range detection and the total
   that range responses must name
 
+## Suggested download names
+
+Both clients read one `Content-Disposition` field from the metadata
+response. Reqwest uses the verified 206 probe when it gives the total
+length and otherwise uses HEAD. Ureq 2 uses HEAD. Repeated lines or
+ambiguous syntax leave `BoltLoadAdapterMeta::filename` unset. Ureq 2
+also hides field values containing raw non-ASCII bytes.
+
+A nonempty `filename*` takes precedence in either order. UTF-8 and
+ISO-8859-1 are built in. An unsupported label, bad extension or decoding
+failure allows a plain ASCII `filename` as fallback. Configure another
+decoder on the adapter before requesting metadata. Both clients accept
+the same callback, which receives the original charset label and the
+bytes after a single percent-decoding pass.
+
+```rust,ignore
+use bolt_load_adapter::DecodeError;
+
+let adapter = adapter.with_filename_decoder(|label, bytes| {
+    if label.eq_ignore_ascii_case("US-ASCII") {
+        if !bytes.is_ascii() {
+            return Err(DecodeError::InvalidBytes);
+        }
+        return String::from_utf8(bytes.to_vec()).map_err(|_| DecodeError::InvalidBytes);
+    }
+    Err(DecodeError::UnsupportedCharset)
+});
+```
+
+Changing the decoder on a cloned Reqwest adapter resets that clone's
+metadata cache. The original keeps its own selection. Names remain
+untrusted, including callback results. `save_into` checks the last path
+component and reports a missing or unsafe name. It never retries a
+different name after a safety failure. `save_to` uses the explicit path.
+
 ## Range Request Detection
 
 Both adapters probe the server to determine range request support:

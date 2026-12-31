@@ -1,237 +1,176 @@
-//! Originally taken from `hyper::header::parsing`.
+//! RFC 8187 extended parameters and explicit character decoding.
 
 use std::{fmt, str::FromStr};
 
 use language_tags::LanguageTag;
-use percent_encoding::AsciiSet;
+use snafu::Snafu;
 
-const HTTP_VALUE: &AsciiSet = &percent_encoding::CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'%')
-    .add(b'\'')
-    .add(b'(')
-    .add(b')')
-    .add(b'*')
-    .add(b',')
-    .add(b'/')
-    .add(b':')
-    .add(b';')
-    .add(b'<')
-    .add(b'-')
-    .add(b'>')
-    .add(b'?')
-    .add(b'[')
-    .add(b'\\')
-    .add(b']')
-    .add(b'{')
-    .add(b'}');
+use super::ParseError;
 
-/// The value part of an extended parameter consisting of three parts:
-/// - The REQUIRED character set name (`charset`).
-/// - The OPTIONAL language information (`language_tag`).
-/// - A character sequence representing the actual value (`value`), separated by single quotes.
-///
-/// It is defined in [RFC 5987 §3.2](https://datatracker.ietf.org/doc/html/rfc5987#section-3.2).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtendedValue {
-    /// The character set that is used to encode the `value` to a string.
-    pub charset: String,
-
-    /// The human language details of the `value`, if available.
-    pub language_tag: Option<LanguageTag>,
-
-    /// The parameter value, as expressed in octets.
-    pub value: Vec<u8>,
+/// A failure to interpret otherwise well-formed parameter bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[non_exhaustive]
+pub enum DecodeError {
+    /// No decoder recognized the declared label.
+    #[snafu(display("unsupported character set"))]
+    UnsupportedCharset,
+    /// The octets are invalid in the declared character set.
+    #[snafu(display("invalid byte sequence"))]
+    InvalidBytes,
+    /// A plain filename contains non-ASCII octets without a charset.
+    #[snafu(display("no character set declared"))]
+    UndeclaredCharset,
 }
 
-/// Parses extended header parameter values (`ext-value`), as defined
-/// in [RFC 5987 §3.2](https://datatracker.ietf.org/doc/html/rfc5987#section-3.2).
+/// An extended parameter with its original label and percent-decoded octets.
 ///
-/// Extended values are denoted by parameter names that end with `*`.
-///
-/// ## ABNF
-///
-/// ```plain
-/// ext-value     = charset  "'" [ language ] "'" value-chars
-///               ; like RFC 2231's <extended-initial-value>
-///               ; (see [RFC 2231 §7])
-///
-/// charset       = "UTF-8" / "ISO-8859-1" / mime-charset
-///
-/// mime-charset  = 1*mime-charsetc
-/// mime-charsetc = ALPHA / DIGIT
-///               / "!" / "#" / "$" / "%" / "&"
-///               / "+" / "-" / "^" / "_" / "`"
-///               / "{" / "}" / "~"
-///               ; as <mime-charset> in [RFC 2978 §2.3]
-///               ; except that the single quote is not included
-///               ; SHOULD be registered in the IANA charset registry
-///
-/// language      = <Language-Tag, defined in [RFC 5646 §2.1]>
-///
-/// value-chars   = *( pct-encoded / attr-char )
-///
-/// pct-encoded   = "%" HEXDIG HEXDIG
-///               ; see [RFC 3986 §2.1]
-///
-/// attr-char     = ALPHA / DIGIT
-///               / "!" / "#" / "$" / "&" / "+" / "-" / "."
-///               / "^" / "_" / "`" / "|" / "~"
-///               ; token except ( "*" / "'" / "%" )
-/// ```
-///
-/// [RFC 2231 §7]: https://datatracker.ietf.org/doc/html/rfc2231#section-7
-/// [RFC 2978 §2.3]: https://datatracker.ietf.org/doc/html/rfc2978#section-2.3
-/// [RFC 3986 §2.1]: https://datatracker.ietf.org/doc/html/rfc5646#section-2.1
-pub fn parse_extended_value(val: &str) -> std::io::Result<ExtendedValue> {
-    // Break into three pieces separated by the single-quote character
-    let mut parts = val.splitn(3, '\'');
+/// Parsing preserves even unfamiliar labels. Use [Self::decode_with] to
+/// supply an additional decoder without changing the HTTP dependency tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtendedValue {
+    charset: String,
+    language: Option<String>,
+    bytes: Vec<u8>,
+}
 
-    // Interpret the first piece as a Charset
-    let charset: String = match parts.next() {
-        None => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "charset is missing",
-            ));
+impl ExtendedValue {
+    /// Creates a UTF-8 parameter, validating the optional BCP 47 language tag.
+    pub fn utf8(value: &str, language: Option<&str>) -> Result<Self, ParseError> {
+        if let Some(tag) = language {
+            validate_language(tag, 0)?;
         }
-        Some(n) => FromStr::from_str(n).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "charset is invalid")
-        })?,
-    };
+        Ok(Self {
+            charset: "UTF-8".to_owned(),
+            language: language.map(str::to_owned),
+            bytes: value.as_bytes().to_vec(),
+        })
+    }
 
-    // Interpret the second piece as a language tag
-    let language_tag: Option<LanguageTag> = match parts.next() {
-        None => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "language tag is missing",
-            ));
+    /// The charset label exactly as supplied by the sender.
+    #[must_use]
+    pub fn charset(&self) -> &str {
+        &self.charset
+    }
+
+    /// The language tag, if present.
+    #[must_use]
+    pub fn language(&self) -> Option<&str> {
+        self.language.as_deref()
+    }
+
+    /// The octets after a single percent-decoding pass.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Decodes UTF-8 or ISO-8859-1, rejecting malformed UTF-8.
+    pub fn decode(&self) -> Result<String, DecodeError> {
+        self.decode_with(|_, _| Err(DecodeError::UnsupportedCharset))
+    }
+
+    /// Calls `extra` only for other labels, passing the original label and octets.
+    pub fn decode_with<F>(&self, extra: F) -> Result<String, DecodeError>
+    where
+        F: FnOnce(&str, &[u8]) -> Result<String, DecodeError>,
+    {
+        if self.charset.eq_ignore_ascii_case("UTF-8") {
+            str::from_utf8(&self.bytes)
+                .map(str::to_owned)
+                .map_err(|_| DecodeError::InvalidBytes)
+        } else if self.charset.eq_ignore_ascii_case("ISO-8859-1") {
+            // Web encoding libraries commonly alias this label to Windows-1252.
+            Ok(self.bytes.iter().copied().map(char::from).collect())
+        } else if self.bytes.is_empty() {
+            Ok(String::new())
+        } else {
+            extra(&self.charset, &self.bytes)
         }
-        Some("") => None,
-        Some(s) => match s.parse() {
-            Ok(lt) => Some(lt),
-            Err(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "language tag is invalid",
-                ));
+    }
+
+    pub(super) fn parse(input: &[u8], offset: usize) -> Result<Self, ParseError> {
+        let invalid = |at| ParseError::Extended {
+            offset: offset + at,
+        };
+        let mut fields = input.splitn(3, |&b| b == b'\'');
+        let label = fields.next().unwrap_or_default();
+        if label.is_empty() {
+            return Err(invalid(0));
+        }
+        if let Some(at) = label.iter().position(|&b| !mime_charset_char(b)) {
+            return Err(invalid(at));
+        }
+        let charset = str::from_utf8(label).map_err(|_| invalid(0))?;
+        let lang = fields.next().ok_or_else(|| invalid(label.len()))?;
+        let value = fields.next().ok_or_else(|| invalid(input.len()))?;
+        let language = if lang.is_empty() {
+            None
+        } else {
+            let at = label.len() + 1;
+            let tag = str::from_utf8(lang).map_err(|_| invalid(at))?;
+            validate_language(tag, offset + at)?;
+            Some(tag.to_owned())
+        };
+        let mut bytes = Vec::with_capacity(value.len());
+        let mut rest = value;
+        while let Some((&byte, tail)) = rest.split_first() {
+            if attr_char(byte) {
+                bytes.push(byte);
+                rest = tail;
+            } else if let [b'%', hi, lo, more @ ..] = rest {
+                let at = input.len() - rest.len();
+                let hex = |b: u8| char::from(b).to_digit(16).ok_or_else(|| invalid(at));
+                bytes.push((hex(*hi)? * 16 + hex(*lo)?) as u8);
+                rest = more;
+            } else {
+                return Err(invalid(input.len() - rest.len()));
             }
-        },
-    };
-
-    // Interpret the third piece as a sequence of value characters
-    let value: Vec<u8> = match parts.next() {
-        None => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "value is missing",
-            ));
         }
-        Some(v) => percent_encoding::percent_decode(v.as_bytes()).collect(),
-    };
+        Ok(Self {
+            charset: charset.to_owned(),
+            language,
+            bytes,
+        })
+    }
+}
 
-    Ok(ExtendedValue {
-        charset,
-        language_tag,
-        value,
-    })
+impl FromStr for ExtendedValue {
+    type Err = ParseError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Self::parse(input.as_bytes(), 0)
+    }
+}
+
+fn validate_language(tag: &str, offset: usize) -> Result<(), ParseError> {
+    tag.parse::<LanguageTag>()
+        .map(|_| ())
+        .map_err(|_| ParseError::Extended { offset })
+}
+
+fn mime_charset_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&+-^_\x60{}~".contains(&b)
+}
+
+fn attr_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$&+-.^_\x60|~".contains(&b)
 }
 
 impl fmt::Display for ExtendedValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let encoded_value = percent_encoding::percent_encode(&self.value[..], HTTP_VALUE);
-        if let Some(ref lang) = self.language_tag {
-            write!(f, "{}'{}'{}", self.charset, lang, encoded_value)
-        } else {
-            write!(f, "{}''{}", self.charset, encoded_value)
+        write!(
+            f,
+            "{}'{}'",
+            self.charset,
+            self.language().unwrap_or_default()
+        )?;
+        for &byte in &self.bytes {
+            if attr_char(byte) {
+                write!(f, "{}", char::from(byte))?;
+            } else {
+                write!(f, "%{byte:02X}")?;
+            }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_extended_value_with_encoding_and_language_tag() {
-        let expected_language_tag = "en".parse::<LanguageTag>().unwrap();
-        // RFC 5987, Section 3.2.2
-        // Extended notation, using the Unicode character U+00A3 (POUND SIGN)
-        let result = parse_extended_value("iso-8859-1'en'%A3%20rates");
-        assert!(result.is_ok());
-        let extended_value = result.unwrap();
-        assert_eq!("iso-8859-1".to_owned(), extended_value.charset);
-        assert!(extended_value.language_tag.is_some());
-        assert_eq!(expected_language_tag, extended_value.language_tag.unwrap());
-        assert_eq!(
-            vec![163, b' ', b'r', b'a', b't', b'e', b's'],
-            extended_value.value
-        );
-    }
-
-    #[test]
-    fn test_parse_extended_value_with_encoding() {
-        // RFC 5987, Section 3.2.2
-        // Extended notation, using the Unicode characters U+00A3 (POUND SIGN)
-        // and U+20AC (EURO SIGN)
-        let result = parse_extended_value("UTF-8''%c2%a3%20and%20%e2%82%ac%20rates");
-        assert!(result.is_ok());
-        let extended_value = result.unwrap();
-        assert_eq!("UTF-8".to_string(), extended_value.charset);
-        assert!(extended_value.language_tag.is_none());
-        assert_eq!(
-            vec![
-                194, 163, b' ', b'a', b'n', b'd', b' ', 226, 130, 172, b' ', b'r', b'a', b't',
-                b'e', b's',
-            ],
-            extended_value.value
-        );
-    }
-
-    #[test]
-    fn test_parse_extended_value_missing_language_tag_and_encoding() {
-        // From: https://greenbytes.de/tech/tc2231/#attwithfn2231quot2
-        let result = parse_extended_value("foo%20bar.html");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_extended_value_partially_formatted() {
-        let result = parse_extended_value("UTF-8'missing third part");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_extended_value_partially_formatted_blank() {
-        let result = parse_extended_value("blank second part'");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_fmt_extended_value_with_encoding_and_language_tag() {
-        let extended_value = ExtendedValue {
-            charset: "ISO-8859-1".to_string(),
-            language_tag: Some("en".parse().expect("Could not parse language tag")),
-            value: vec![163, b' ', b'r', b'a', b't', b'e', b's'],
-        };
-        assert_eq!("ISO-8859-1'en'%A3%20rates", format!("{extended_value}"));
-    }
-
-    #[test]
-    fn test_fmt_extended_value_with_encoding() {
-        let extended_value = ExtendedValue {
-            charset: "UTF-8".to_string(),
-            language_tag: None,
-            value: vec![
-                194, 163, b' ', b'a', b'n', b'd', b' ', 226, 130, 172, b' ', b'r', b'a', b't',
-                b'e', b's',
-            ],
-        };
-        assert_eq!(
-            "UTF-8''%C2%A3%20and%20%E2%82%AC%20rates",
-            format!("{extended_value}")
-        );
+        Ok(())
     }
 }

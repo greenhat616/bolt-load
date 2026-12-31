@@ -9,9 +9,8 @@ use std::{
 
 use async_once_cell::OnceCell;
 use bolt_load_http::{
-    ContentCoding, RangeHeaders, classify_status,
-    header::{ContentDisposition, parse_retry_after},
-    limit_range_body, validate_range_response,
+    ContentCoding, RangeHeaders, classify_status, header::parse_retry_after, limit_range_body,
+    validate_range_response,
 };
 use futures::Stream;
 use reqwest::header::{
@@ -22,11 +21,13 @@ use snafu::IntoError;
 use url::Url;
 
 use super::{
-    AnyBytesStream, AnyStream, BoltLoadAdapter, BoltLoadAdapterMeta, ContentRange, FullResponse,
+    AnyBytesStream, AnyStream, BoltLoadAdapter, BoltLoadAdapterMeta, ContentRange, DecodeError,
+    FullResponse,
     error::{
         AdapterError, UnretryableError, retryable::IoSnafu as RetryableIoSnafu,
         unretryable::IoSnafu as UnretryableIoSnafu,
     },
+    filename::FilenameDecoder,
 };
 
 type BeforeRequestFn =
@@ -63,6 +64,7 @@ pub struct ReqwestAdapter {
     client: reqwest::Client,
     target: Target,
     context: Arc<OnceCell<Context>>,
+    filename_decoder: FilenameDecoder,
     before_request: Option<BeforeRequestFn>,
 }
 
@@ -76,6 +78,7 @@ impl IntoReqwestAdapter for reqwest::Client {
             client: self,
             target: Target(target.0, target.1),
             context: Arc::new(OnceCell::new()),
+            filename_decoder: FilenameDecoder::default(),
             before_request: None,
         }
     }
@@ -171,6 +174,21 @@ fn check_range(
 }
 
 impl ReqwestAdapter {
+    /// Adds a decoder for nonempty extended filenames outside UTF-8 and ISO-8859-1.
+    /// It receives the declared charset and the percent-decoded octets. An
+    /// error permits fallback to a plain ASCII filename. Returned names are
+    /// untrusted and are checked by the task when saving into a directory.
+    #[must_use]
+    pub fn with_filename_decoder<F>(mut self, extra: F) -> Self
+    where
+        F: Fn(&str, &[u8]) -> Result<String, DecodeError> + Send + Sync + 'static,
+    {
+        self.filename_decoder = FilenameDecoder::new(extra);
+        // Clones with different decoders cannot share the resolved filename.
+        self.context = Arc::new(OnceCell::new());
+        self
+    }
+
     async fn perform_head(&self) -> Result<reqwest::Response, AdapterError> {
         let response = self
             .apply_before_request(
@@ -230,12 +248,13 @@ impl ReqwestAdapter {
         }
     }
 
-    async fn suggest_filename(response: &reqwest::Response) -> Option<String> {
-        response
-            .headers()
-            .get(CONTENT_DISPOSITION)
-            .and_then(|v| ContentDisposition::from_raw(v).ok())
-            .and_then(|d| d.get_filename().map(String::from))
+    fn suggest_filename(&self, response: &reqwest::Response) -> Option<String> {
+        let mut values = response.headers().get_all(CONTENT_DISPOSITION).iter();
+        let only = values.next()?;
+        if values.next().is_some() {
+            return None;
+        }
+        self.filename_decoder.suggest(only.as_bytes())
     }
 
     async fn get_context(&self) -> Result<&Context, AdapterError> {
@@ -312,8 +331,7 @@ async fn fetch_remote_meta(adapter: &ReqwestAdapter) -> Result<Context, AdapterE
     if let Some(size) = probed.and_then(|range| range.complete) {
         return Ok(Context {
             is_range_stream_available,
-            meta: BoltLoadAdapterMeta::new(size)
-                .with_filename(ReqwestAdapter::suggest_filename(&response).await),
+            meta: BoltLoadAdapterMeta::new(size).with_filename(adapter.suggest_filename(&response)),
         });
     }
 
@@ -326,16 +344,16 @@ async fn fetch_remote_meta(adapter: &ReqwestAdapter) -> Result<Context, AdapterE
         is_range_stream_available = true;
     }
 
-    return Ok(Context {
+    Ok(Context {
         is_range_stream_available,
         meta: BoltLoadAdapterMeta::new(
             ReqwestAdapter::get_content_size(&response)
                 .to_u64()
                 .unwrap_or_default(),
         )
-        .with_filename(ReqwestAdapter::suggest_filename(&response).await)
+        .with_filename(adapter.suggest_filename(&response))
         .with_content_encoding(content_coding(&response).or(probe_coding)),
-    });
+    })
 }
 
 impl BoltLoadAdapter for ReqwestAdapter {

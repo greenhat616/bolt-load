@@ -10,9 +10,8 @@ use bolt_load_core::adapter::{
     UnretryableError, error::unretryable::IoSnafu as UnretryableIoSnafu,
 };
 use bolt_load_http::{
-    RangeHeaders, classify_status,
-    header::{ContentDisposition, parse_retry_after},
-    limit_range_body, validate_range_response,
+    RangeHeaders, classify_status, header::parse_retry_after, limit_range_body,
+    validate_range_response,
 };
 use bolt_load_utils::reader::CrossRuntimeStream;
 use futures::Stream;
@@ -21,7 +20,7 @@ use ureq2::{Agent, Request};
 
 use super::{
     AdapterError, AnyBytesStream, AnyStream, BoltLoadAdapter, BoltLoadAdapterMeta, ContentRange,
-    FullResponse, RetryableError,
+    DecodeError, FullResponse, RetryableError, filename::FilenameDecoder,
 };
 
 type BeforeRequestFn = Box<dyn Fn(Request) -> Request + Send + Sync>;
@@ -32,6 +31,7 @@ pub struct UreqAdapter {
     agent: Agent,
     target: (String, url::Url),
     head_response: Arc<async_lock::Mutex<Option<ureq2::Response>>>,
+    filename_decoder: FilenameDecoder,
     before_request: Option<BeforeRequestFn>,
     call: Arc<Option<CallFn>>,
 }
@@ -48,6 +48,7 @@ impl IntoUreqAdapter for ureq2::Agent {
             agent: self,
             target: (method, target.1),
             head_response: Arc::new(async_lock::Mutex::new(None)),
+            filename_decoder: FilenameDecoder::default(),
             before_request: None,
             call: Arc::new(None),
         }
@@ -121,6 +122,20 @@ fn any_status(
 }
 
 impl UreqAdapter {
+    /// Adds a decoder for nonempty extended filenames outside UTF-8 and ISO-8859-1.
+    /// It receives the declared charset and the percent-decoded octets. An
+    /// error permits fallback to a plain ASCII filename. Returned names are
+    /// untrusted and are checked by the task when saving into a directory.
+    #[must_use]
+    pub fn with_filename_decoder<F>(mut self, extra: F) -> Self
+    where
+        F: Fn(&str, &[u8]) -> Result<String, DecodeError> + Send + Sync + 'static,
+    {
+        self.filename_decoder = FilenameDecoder::new(extra);
+
+        self
+    }
+
     pub fn before_request(&mut self, f: impl Fn(Request) -> Request + Send + Sync + 'static) {
         self.before_request = Some(Box::new(f));
     }
@@ -191,11 +206,19 @@ impl UreqAdapter {
     }
 
     fn suggest_filename(&self, response: &ureq2::Response) -> Option<String> {
-        response
-            .header("content-disposition")
-            .and_then(|v| http::HeaderValue::from_str(v).ok())
-            .and_then(|v| ContentDisposition::from_raw(&v).ok())
-            .and_then(|d| d.get_filename().map(String::from))
+        let name = http::header::CONTENT_DISPOSITION.as_str();
+        // all() can omit unreadable lines. Count names before reading a value.
+        if response
+            .headers_names()
+            .iter()
+            .filter(|n| n.eq_ignore_ascii_case(name))
+            .count()
+            != 1
+        {
+            return None;
+        }
+        self.filename_decoder
+            .suggest(response.header(name)?.as_bytes())
     }
 }
 
