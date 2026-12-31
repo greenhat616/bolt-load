@@ -293,7 +293,11 @@ impl TryFrom<&HeaderValue> for ContentDisposition {
     type Error = ParseError;
 
     fn try_from(wire: &HeaderValue) -> Result<Self, Self::Error> {
-        Self::try_from(wire.clone())
+        let parts = parse::parse(wire.as_bytes(), parse::Mode::Strict)?;
+        Ok(Self {
+            parts,
+            wire: wire.clone(),
+        })
     }
 }
 

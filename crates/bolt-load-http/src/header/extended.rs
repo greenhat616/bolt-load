@@ -70,6 +70,8 @@ impl ExtendedValue {
     }
 
     /// Calls `extra` only for other labels, passing the original label and octets.
+    /// Direct decoding checks the label even for an empty value. Filename
+    /// selection skips empty candidates before calling this method.
     pub fn decode_with<F>(&self, extra: F) -> Result<String, DecodeError>
     where
         F: FnOnce(&str, &[u8]) -> Result<String, DecodeError>,
@@ -81,8 +83,6 @@ impl ExtendedValue {
         } else if self.charset.eq_ignore_ascii_case("ISO-8859-1") {
             // Web encoding libraries commonly alias this label to Windows-1252.
             Ok(self.bytes.iter().copied().map(char::from).collect())
-        } else if self.bytes.is_empty() {
-            Ok(String::new())
         } else {
             extra(&self.charset, &self.bytes)
         }
@@ -143,6 +143,13 @@ impl FromStr for ExtendedValue {
 }
 
 fn validate_language(tag: &str, offset: usize) -> Result<(), ParseError> {
+    // language-tags 0.3 accepts malformed standalone private-use tags.
+    // Enforce RFC 5646 §2.1 subtag boundaries before checking the grammar.
+    if !tag.split('-').all(|part| {
+        (1..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    }) {
+        return Err(ParseError::Extended { offset });
+    }
     tag.parse::<LanguageTag>()
         .map(|_| ())
         .map_err(|_| ParseError::Extended { offset })

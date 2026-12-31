@@ -341,6 +341,89 @@ fn recovery_is_limited_to_downloads() {
 }
 
 #[test]
+fn private_use_language_subtags_are_checked_before_decoding() {
+    for tag in ["x--", "x-abc-", "x-123456789", "X--a", "x-ø", "x-a_b"] {
+        assert!(ExtendedValue::utf8("bad", Some(tag)).is_err(), "{tag}");
+        for charset in ["UTF-8", "other"] {
+            let value = format!("{charset}'{tag}'bad");
+            assert!(value.parse::<ExtendedValue>().is_err(), "{value}");
+            let field = format!("attachment;filename=base;filename*={value}");
+            assert_eq!(
+                field.parse::<Cd>().unwrap_err(),
+                ParseError::Extended {
+                    offset: field.find(tag).unwrap()
+                },
+                "{field}",
+            );
+            assert_eq!(
+                download_filename_with(field.as_bytes(), unexpected).as_deref(),
+                Some("base"),
+                "{field}",
+            );
+        }
+    }
+    for tag in ["x-a", "x-12345678"] {
+        let value = ExtendedValue::utf8("good", Some(tag)).unwrap();
+        let field = format!("attachment;filename=base;filename*={value}");
+        assert_eq!(field.parse::<Cd>().unwrap().filename_ext(), Some(&value));
+        assert_eq!(
+            download_filename_with(field.as_bytes(), unexpected).as_deref(),
+            Some("good")
+        );
+    }
+}
+
+#[test]
+fn empty_extension_still_requires_a_known_charset_for_direct_decoding() {
+    let value: ExtendedValue = "Unknown''".parse().unwrap();
+    assert_eq!(value.decode(), Err(DecodeError::UnsupportedCharset));
+    let result = value.decode_with(|label, bytes| {
+        assert_eq!(label, "Unknown");
+        assert!(bytes.is_empty());
+        Err(DecodeError::InvalidBytes)
+    });
+    assert_eq!(result, Err(DecodeError::InvalidBytes));
+    let field = b"inline;filename*=Unknown''";
+    assert_eq!(
+        Cd::parse_bytes(field)
+            .unwrap()
+            .preferred_filename_with(unexpected),
+        Ok(None)
+    );
+    assert_eq!(download_filename_with(field, unexpected), None);
+}
+
+#[test]
+fn empty_custom_decoding_uses_only_a_nonempty_ascii_fallback() {
+    for (suffix, expected) in [(";filename=base", Some("base")), ("", None)] {
+        let field: Cd = format!("inline;filename*=custom''data{suffix}")
+            .parse()
+            .unwrap();
+        let name = field.preferred_filename_with(|label, bytes| {
+            assert_eq!(label, "custom");
+            assert_eq!(bytes, b"data");
+            Ok(String::new())
+        });
+        assert_eq!(name, Ok(expected.map(str::to_owned)));
+    }
+}
+
+#[test]
+fn extension_errors_take_precedence_over_an_opaque_fallback() {
+    for (value, error) in [
+        ("Unknown''data", DecodeError::UnsupportedCharset),
+        ("UTF-8''%FF", DecodeError::InvalidBytes),
+    ] {
+        let mut field = b"attachment;filename=\"\xff\";filename*=".to_vec();
+        field.extend_from_slice(value.as_bytes());
+        assert_eq!(
+            Cd::parse_bytes(&field).unwrap().preferred_filename(),
+            Err(error)
+        );
+    }
+}
+
+#[test]
 fn builtins_and_empty_values_bypass_the_callback() {
     for (parameters, expected) in [
         ("filename*=uTf-8'en'%2541+", Some("%41+")),

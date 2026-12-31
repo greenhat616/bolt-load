@@ -3,7 +3,7 @@
 #![cfg(any(feature = "reqwest", feature = "ureq2"))]
 
 use bolt_load_adapter::DecodeError;
-use bolt_load_core::adapter::BoltLoadAdapter;
+use bolt_load_core::adapter::{AdapterError, BoltLoadAdapter, UnretryableError};
 use bolt_load_tests::adapter::disposition::{BODY, serve};
 use pretty_assertions::assert_eq;
 use url::Url;
@@ -179,11 +179,25 @@ async fn custom_decoders_and_cached_metadata() {
 
 #[tokio::test]
 async fn attonly403_does_not_make_an_error_a_download() {
+    fn assert_forbidden<T>(result: Result<T, AdapterError>) {
+        assert!(matches!(
+            result,
+            Err(AdapterError::Unretryable {
+                source: UnretryableError::Unauthorized { status: 403, .. }
+            })
+        ));
+    }
+
+    async fn check_forbidden(adapter: impl BoltLoadAdapter) {
+        assert_forbidden(adapter.retrieve_meta().await);
+        assert_forbidden(adapter.full_stream().await);
+    }
+
     let (port, server) = serve(&[], None).await.unwrap();
     let url = address(port).join("403").unwrap();
     #[cfg(feature = "reqwest")]
-    assert!(asynchronous(&url).full_stream().await.is_err());
+    check_forbidden(asynchronous(&url)).await;
     #[cfg(feature = "ureq2")]
-    assert!(blocking(&url).full_stream().await.is_err());
+    check_forbidden(blocking(&url)).await;
     server.abort();
 }
