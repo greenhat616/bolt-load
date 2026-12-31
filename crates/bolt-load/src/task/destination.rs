@@ -165,6 +165,38 @@ mod tests {
     }
 
     #[test]
+    fn tc2231_save_into_resolution() {
+        use bolt_load_http::header::{DecodeError, download_filename_with};
+        use bolt_load_tests::adapter::tc2231::CASES;
+
+        let dir = Path::new("out");
+        let dest = Destination::Dir(dir.into());
+        for (id, field, expected) in CASES {
+            let name = download_filename_with(field, |_, _| Err(DecodeError::UnsupportedCharset));
+            let result = dest.resolve(&meta(name.as_deref()));
+            match expected.component() {
+                Some(component) => assert_eq!(result.unwrap(), dir.join(component), "{id}"),
+                None => assert!(
+                    matches!(result, Err(DownloadError::MissingFilename)),
+                    "{id}"
+                ),
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn accepted_names_resolve_idempotently(name in proptest::prelude::any::<String>()) {
+            if let Ok(component) = safe_file_name(&name) {
+                assert_eq!(safe_file_name(component).unwrap(), component);
+                assert_eq!(Path::new(component).components().count(), 1);
+                assert!(!component.contains(['/', '\\']));
+                assert!(!component.chars().any(char::is_control));
+            }
+        }
+    }
+
+    #[test]
     fn traversal_is_reduced_to_the_final_segment() {
         for (name, expected) in [
             ("file.bin", "file.bin"),

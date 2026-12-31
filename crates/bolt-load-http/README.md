@@ -121,19 +121,63 @@ assert_eq!(
 
 ## Header parsing (`header`)
 
-HTTP header parsing utilities adapted from actix-web, implementing:
+### Content-Disposition
 
-- **`ContentDisposition`** — RFC 2183 / 6266 / 7578 `Content-Disposition`
-  header parser and formatter.
-  - Extracts `filename` and `filename*` (RFC 5987 extended values with
-    charset and language tag).
-  - Supports `inline`, `attachment`, `form-data`, and extension types.
-  - Implements the `headers::Header` trait for typed header decoding.
+Earlier versions adapted Actix Web's disposition model and Hyper's
+extended-value parser. The byte parser and validated constructors here
+retain Actix Web's filename fallback and quoting conventions.
 
-- **`ExtendedValue`** — RFC 5987 extended parameter value parser
-  (`charset'language'percent-encoded-value`).
-  - Handles UTF-8, ISO-8859-1, and arbitrary charsets.
-  - Percent-decodes the value portion.
+`header::ContentDisposition` parses one HTTP response field under
+[RFC 6266](https://www.rfc-editor.org/rfc/rfc6266#section-4) and
+[RFC 8187](https://www.rfc-editor.org/rfc/rfc8187#section-3.2.1).
+Use `TryFrom` with an owned or borrowed `http::HeaderValue`, `parse_bytes`
+for octets, or `FromStr` for text. Invalid syntax and duplicate parameter
+names return a `ParseError` with a byte offset. Typed reads reject multiple
+field lines. With `headers::HeaderMapExt`, `typed_try_get` distinguishes an
+absent field from a malformed one.
+
+```rust
+use bolt_load_http::header::ContentDisposition as Cd;
+use headers::HeaderMapExt;
+use http::{HeaderMap, HeaderValue, header::CONTENT_DISPOSITION};
+
+let mut headers = HeaderMap::new();
+headers.typed_insert(Cd::attachment("报告.pdf"));
+let raw: &HeaderValue = &headers[CONTENT_DISPOSITION];
+let cd = Cd::try_from(raw).unwrap();
+assert_eq!(cd.filename_bytes(), Some(&b"__.pdf"[..]));
+assert_eq!(cd.preferred_filename().unwrap().as_deref(), Some("报告.pdf"));
+assert_eq!(headers.typed_get::<Cd>(), Some(cd));
+```
+
+For migration from the previous 0.x API, replace `from_raw` with
+`try_from` and field access with `disposition()`, `parameters()` and
+`parameter(name)`. Use `filename_bytes()` for the unquoted plain bytes,
+`filename_ext()` for the extended parameter, or `preferred_filename()`
+for a suggested name. The latter prefers nonempty `filename*`, then a
+nonempty ASCII `filename`. If decoding fails with no usable fallback it
+returns `DecodeError`. Missing or empty values yield `Ok(None)`.
+
+`ExtendedValue` exposes `charset()`, `language()` and `as_bytes()` after
+one percent-decoding pass. `decode()` supports UTF-8 and ISO-8859-1
+directly. `decode_with` and `preferred_filename_with` accept an extra
+decoder for other labels. Ordinary quoted bytes have no declared charset.
+No percent, encoded-word or character-set guessing applies to them.
+
+Use `attachment` or `inline` to build a filename, or `try_from_parts` with
+`DispositionParam::plain` and `DispositionParam::extended` for custom
+fields. New fields require ASCII plain values and UTF-8 extensions.
+Construction validates and caches the wire value. Forward parsed fields
+with `AsRef<HeaderValue>` or `HeaderValue::from` to preserve original bytes.
+`Display` is lossy for non-UTF-8 input. The separate
+`headers::ContentDisposition` type can exchange fields through the same map.
+
+Download clients can use `download_filename_with` after checking that
+exactly one line exists. It tolerates empty parameter slots and skips
+isolated malformed extended values. The result still needs a destination
+safety check.
+
+### Retry-After
 
 - **`parse_retry_after`** — RFC 9110 `Retry-After` parser.
   - Accepts delay-seconds and HTTP-dates; a past date is no delay.
@@ -146,7 +190,7 @@ HTTP header parsing utilities adapted from actix-web, implementing:
 | `bolt-load-core` | Error types and `ContentRange` |
 | `bytes`, `futures` | The range body limit |
 | `http`, `headers` | The `Header` trait for `ContentDisposition` |
-| `regex`, `language-tags`, `percent-encoding` | `Content-Disposition` and extended values |
+| `language-tags`, `snafu` | Language tags and typed header errors |
 | `httpdate` | HTTP-dates in `Retry-After` |
 
 ## License

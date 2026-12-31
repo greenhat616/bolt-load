@@ -19,10 +19,11 @@ futures = { workspace = true }
 # Header parsing
 http = "1"
 headers = "0.4"
-regex = "1"
+snafu = { workspace = true }
 language-tags = "0.3"
-percent-encoding = "2.3"
 httpdate = "1"
 
 [dev-dependencies]
+bolt-load-tests = { path = "../bolt-load-tests" }
+proptest = "1"
 pretty_assertions = { workspace = true }

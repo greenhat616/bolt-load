@@ -575,6 +575,101 @@ async fn test_save_into_rejects_hostile_filenames() {
     assert_eq!(entries.len(), 1, "only evil.bin was written: {entries:?}");
 }
 
+/// Exercise the whole path from a metadata response to the directory entry.
+/// A selected but unsafe extended name must never retry the ASCII fallback.
+#[cfg(feature = "reqwest")]
+#[tokio::test]
+async fn save_into_uses_one_decoded_component_from_http() {
+    use bolt_load_adapter::reqwest::IntoReqwestAdapter;
+    use bolt_load_tests::adapter::disposition::{BODY, serve};
+
+    enum Outcome {
+        File(&'static str),
+        Invalid,
+        Missing,
+    }
+    use Outcome::{File, Invalid, Missing};
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let platform = |name| if cfg!(windows) { Invalid } else { File(name) };
+    for (parameters, expected) in [
+        (r#"filename="/root.csv""#, File("root.csv")),
+        (r#"filename="\\drive.csv""#, File("drive.csv")),
+        ("filename*=UTF-8''%5Chidden.csv", File("hidden.csv")),
+        ("filename*=UTF-8''..%2Fleaf", File("leaf")),
+        ("filename*=UTF-8''folder%5C%E6%96%87.txt", File("文.txt")),
+        ("filename*=UTF-8''a%252Fb", File("a%2Fb")),
+        ("filename*=UTF-8''%00;filename=backup", Invalid),
+        ("filename*=UTF-8''%2E", Invalid),
+        ("filename*=UTF-8''a%2F..", Invalid),
+        ("filename*=UTF-8''a%2F", Invalid),
+        ("filename*=ISO-8859-1''%80", Invalid),
+        ("filename*=UTF-8''name%20", platform("name ")),
+        ("filename*=UTF-8''NUL.txt", platform("NUL.txt")),
+        ("filename*=UTF-8''D%3Afile", platform("D:file")),
+        ("filename*=custom''path", File("decoded")),
+        ("filename*=custom''control;filename=backup", Invalid),
+        ("filename*=UTF-8''", Missing),
+        ("filename=\"\"", Missing),
+        ("filename*=UTF-8''%E4", Missing),
+        ("filename=a;filename=b", Missing),
+        ("name=other", Missing),
+    ] {
+        let field = format!("attachment;{parameters}");
+        let (port, server) = serve(&[field.as_bytes()], None).await.unwrap();
+        let url = reqwest::Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let adapter = client
+            .clone()
+            .into_reqwest_adapter((reqwest::Method::GET, url))
+            .with_filename_decoder(|label, bytes| {
+                assert_eq!(label, "custom");
+                match bytes {
+                    b"path" => Ok("../decoded".into()),
+                    b"control" => Ok("bad\nname".into()),
+                    _ => panic!("unexpected custom value"),
+                }
+            });
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("downloads");
+        std::fs::create_dir(&dir).unwrap();
+        let result = watchdog(builder(adapter.clone()).save_into(&dir).spawn().unwrap()).await;
+        let name = match expected {
+            File(name) => {
+                assert_eq!(result.unwrap().path, dir.join(name));
+                name
+            }
+            error => {
+                match error {
+                    Invalid => assert!(
+                        matches!(result, Err(DownloadError::InvalidFilename { .. })),
+                        "{field}: {result:?}"
+                    ),
+                    Missing => assert!(
+                        matches!(result, Err(DownloadError::MissingFilename)),
+                        "{field}: {result:?}"
+                    ),
+                    File(_) => unreachable!(),
+                }
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+                let path = dir.join("explicit.bin");
+                let output = watchdog(builder(adapter).save_to(&path).spawn().unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(output.path, path);
+                "explicit.bin"
+            }
+        };
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(entries, vec![dir.join(name)], "{field}");
+        assert_hash(&entries[0], &calculate_blake3(BODY), BODY.len());
+        server.abort();
+    }
+}
+
 // ============================================================================
 // Actual Download Tests with Hash Verification
 // ============================================================================
